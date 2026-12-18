@@ -46,8 +46,13 @@ const CLOCK_OFFSET_NS: ClockDiff = -500_000;
 
 pub type SamplesRequestCallback = Box<dyn FnMut(Clock, usize, &mut [Sample]) + Send + 'static>;
 
+enum Output {
+  Dante(UdpSocket),
+  StereoL24(super::StereoL24Output),
+}
+
 struct Flow {
-  socket: UdpSocket,
+  output: Output,
   channel_indices: Vec<Option<usize>>,
   next_ts: LongClock,
   fpp: usize,
@@ -57,6 +62,18 @@ struct Flow {
 }
 
 impl Flow {
+  fn stereo_l24(output: super::StereoL24Output) -> Self {
+    Self {
+      output: Output::StereoL24(output),
+      channel_indices: vec![Some(0), Some(1)],
+      next_ts: 0,
+      fpp: 48,
+      bytes_per_sample: 3,
+      expires: None,
+      expired: Arc::new(AtomicBool::new(false)),
+    }
+  }
+
   fn bootstrap_next_ts(&mut self, now: LongClock) {
     let remainder = now % (self.fpp as LongClock);
     self.next_ts = now.wrapping_add(self.fpp as LongClock - remainder);
@@ -95,6 +112,7 @@ struct FlowsTransmitterInternal<P: ProxyToSamplesBuffer> {
   clock_recv: RealTimeBoxReceiver<Option<ClockOverlay>>,
   sample_rate: u32,
   flows: Vec<Option<Flow>>,
+  stereo: Option<Flow>,
   clock: MediaClock,
   channels_sources: Vec<RBOutput<Sample, P>>,
   send_latency_samples: usize,
@@ -135,7 +153,10 @@ impl<P: ProxyToSamplesBuffer> FlowsTransmitterInternal<P> {
     let mut max_missing_samples = 0;
     let dither_16 = self.should_dither(16);
     let dither_24 = self.should_dither(24);
-    for flow in &mut self.flows.iter_mut().filter_map(|opt| opt.as_mut()) {
+    // In mixed mode use one read head. A 32-frame subscriber and a
+    // 48-frame output otherwise publish competing clock snapshots.
+    let stereo_drives_head = self.stereo.is_some();
+    for flow in self.stereo.iter_mut().chain(self.flows.iter_mut().flatten()) {
       if flow.expired.load(Ordering::Relaxed) {
         continue;
       }
@@ -159,10 +180,12 @@ impl<P: ProxyToSamplesBuffer> FlowsTransmitterInternal<P> {
         pbuff[1..5].copy_from_slice(&(seconds as u32).to_be_bytes());
         pbuff[5..9].copy_from_slice(&(subsec_samples as u32).to_be_bytes());
         let start_ts = (flow.next_ts as Clock).wrapping_add_signed(self.timestamp_shift);
-        self.read_position.store(start_ts, Ordering::Release);
-        if let Some(snapshot) = &self.read_position_snapshot {
+        if !stereo_drives_head || matches!(flow.output, Output::StereoL24(_)) {
+          self.read_position.store(start_ts, Ordering::Release);
+          if let Some(snapshot) = &self.read_position_snapshot {
             let nanos = self.snapshot_ref_instant.elapsed().as_nanos() as u64;
             snapshot.publish(start_ts, nanos);
+          }
         }
         for (index_in_flow, &ch_opt) in flow.channel_indices.iter().enumerate() {
           if let Some(ch_index) = ch_opt {
@@ -208,14 +231,26 @@ impl<P: ProxyToSamplesBuffer> FlowsTransmitterInternal<P> {
           }
         }
         let to_send = 9 + stride * flow.fpp;
-        if let Ok(written) = flow.socket.send(&pbuff[0..to_send]) {
-          if written == to_send {
-            flow.next_ts = flow.next_ts.wrapping_add(flow.fpp.try_into().unwrap());
-          } else {
-            warn!("written {written}, should have {to_send}");
+        let advance = match &mut flow.output {
+          Output::Dante(socket) => match socket.send(&pbuff[..to_send]) {
+            Ok(written) if written == to_send => true,
+            Ok(written) => {
+              warn!("written {written}, should have {to_send}");
+              false
+            }
+            Err(_) => {
+              warn!("send returned error");
+              false
+            }
+          },
+          Output::StereoL24(output) => {
+            output(packet_ts, &pbuff[9..to_send]);
+            // Never retry a missed realtime deadline in the shared TX loop.
+            true
           }
-        } else {
-          warn!("send returned error");
+        };
+        if advance {
+          flow.next_ts = flow.next_ts.wrapping_add(flow.fpp.try_into().unwrap());
         }
         iterations += 1;
         if (iterations % 16) == 0 {
@@ -229,12 +264,12 @@ impl<P: ProxyToSamplesBuffer> FlowsTransmitterInternal<P> {
           }
         }
       }
-      if process_events && flow.expires.is_some() {
-        if let Ok(_) = flow.socket.recv(&mut pbuff) {
+      if let (true, Some(expires), Output::Dante(socket)) = (process_events, flow.expires, &flow.output) {
+        if let Ok(_) = socket.recv(&mut pbuff) {
           flow.keep_alive(now as Clock, sample_rate);
-        } else if wrapped_diff(flow.expires.unwrap(), now as Clock) < 0 {
+        } else if wrapped_diff(expires, now as Clock) < 0 {
           flow.expired.store(true, Ordering::Release);
-          info!("flow dst {:?} expired", flow.socket.peer_addr().ok());
+          info!("flow dst {:?} expired", socket.peer_addr().ok());
         }
       }
     }
@@ -266,7 +301,7 @@ impl<P: ProxyToSamplesBuffer> FlowsTransmitterInternal<P> {
         self.clock.update_overlay(*clkovl);
         if !had_clock {
           let now = self.now().unwrap();
-          for flow in &mut self.flows.iter_mut().filter_map(|opt| opt.as_mut()) {
+          for flow in self.stereo.iter_mut().chain(self.flows.iter_mut().flatten()) {
             flow.bootstrap_next_ts(now);
             flow.keep_alive(now as Clock, self.sample_rate);
           }
@@ -287,9 +322,9 @@ impl<P: ProxyToSamplesBuffer> FlowsTransmitterInternal<P> {
     set_current_thread_realtime(81);
     loop {
       let min_next_ts = self
-        .flows
+        .stereo
         .iter()
-        .filter_map(|opt| opt.as_ref())
+        .chain(self.flows.iter().flatten())
         .filter(|flow| !flow.expired.load(Ordering::Relaxed))
         .map(|&ref flow| flow.next_ts as Clock)
         .min_by(|&a, &b| wrapped_diff(a, b).cmp(&0));
@@ -400,7 +435,7 @@ impl<P: ProxyToSamplesBuffer> FlowsTransmitterInternal<P> {
           expired,
         } => {
           let mut flow = Flow {
-            socket,
+            output: Output::Dante(socket),
             channel_indices,
             next_ts: 0,
             fpp,
@@ -489,6 +524,7 @@ impl FlowsTransmitter {
     read_position: Arc<AtomicUsize>,
     read_position_snapshot: Option<Arc<super::ReadPositionSnapshot>>,
     on_transfer: Option<TransferNotifier>,
+    stereo_output: Option<super::StereoL24Output>,
   ) {
     let latency: u32 = (latency_ns as u64 * sample_rate as u64 / 1_000_000_000u64).try_into().unwrap();
     let mut internal = FlowsTransmitterInternal {
@@ -496,6 +532,7 @@ impl FlowsTransmitter {
       clock_recv,
       sample_rate,
       flows: (0..MAX_FLOWS).map(|_| None).collect_vec(),
+      stereo: stereo_output.map(Flow::stereo_l24),
       clock: MediaClock::new(false /* TODO */),
       channels_sources: channels_outputs,
       send_latency_samples: latency.try_into().unwrap(), // TODO in ALSA plugin should be 0, the more the worse because aplay wants to fill the whole buffer
@@ -530,6 +567,7 @@ impl FlowsTransmitter {
     read_position: Arc<AtomicUsize>,
     read_position_snapshot: Option<Arc<super::ReadPositionSnapshot>>,
     on_transfer: Option<TransferNotifier>,
+    stereo_output: Option<super::StereoL24Output>,
   ) -> (Self, JoinHandle<()>) {
     let (tx, rx) = mpsc::channel(100);
     let tx1 = tx.clone();
@@ -550,6 +588,7 @@ impl FlowsTransmitter {
         read_position,
         read_position_snapshot,
         on_transfer,
+        stereo_output,
       )
       .boxed_local()
     });
@@ -752,5 +791,106 @@ impl FlowsTransmitter {
   }
   pub fn get_flows_info(&self) -> &Vec<Option<FlowInfo>> {
     &self.flows_info
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::device_server::ReadPositionSnapshot;
+  use crate::ring_buffer::new_owned;
+  use crate::util::real_time_box_channel;
+
+  #[test]
+  fn stereo_output_uses_the_same_clock_and_samples_as_dante() {
+    let (mut left, l) = new_owned(256, 48000, 0);
+    let (mut right, r) = new_owned(256, 48000, 0);
+    // Include low bits which a 24-bit transport must discard. Leave a
+    // partial final block to exercise silence padding on both outputs.
+    left.write_from_at(48000, (0..89).map(|i| (i << 8) | 0xab));
+    right.write_from_at(48000, (0..89).map(|i| i32::MIN + (i << 8) + 1));
+    let (send, recv) = std::sync::mpsc::channel();
+    let mut stereo = Flow::stereo_l24(Box::new(move |ts, pcm| {
+      send.send((ts, pcm.to_vec())).unwrap();
+    }));
+    stereo.bootstrap_next_ts(47999);
+    let snapshot = Arc::new(ReadPositionSnapshot::new());
+    let start = std::time::Instant::now();
+    snapshot.init_ref_instant(start);
+    let mut tx = FlowsTransmitterInternal {
+      commands_receiver: mpsc::channel(1).1,
+      clock_recv: real_time_box_channel::channel(Box::new(None)).1,
+      sample_rate: 48000,
+      flows: vec![],
+      stereo: Some(stereo),
+      clock: MediaClock::new(false),
+      channels_sources: vec![l, r],
+      send_latency_samples: 0,
+      clock_offset_samples: -24,
+      max_lag_samples: 480,
+      timestamp_shift: 0,
+      tx_source_bit_depth: 24,
+      current_timestamp: Arc::new(AtomicUsize::new(usize::MAX)),
+      read_position: Arc::new(AtomicUsize::new(usize::MAX)),
+      read_position_snapshot: Some(snapshot.clone()),
+      snapshot_ref_instant: start,
+      on_transfer: None,
+    };
+    let mut rng = SmallRng::seed_from_u64(1);
+    tx.transmit(&mut rng, 47999, false);
+    assert!(recv.try_recv().is_err());
+    // No Dante subscription. Wake late and catch up without changing phase.
+    tx.transmit(&mut rng, 48049, true);
+    let (ts0, mut pcm) = recv.try_recv().unwrap();
+    let (ts1, second) = recv.try_recv().unwrap();
+    assert_eq!((ts0, ts1), (47976, 48024));
+    assert_eq!(snapshot.try_read().unwrap().0, 48048);
+    assert_eq!(tx.read_position.load(Ordering::Acquire), 48048);
+    pcm.extend(second);
+    assert_eq!(pcm.len(), 96 * 6);
+    for i in 0..89 {
+      assert_eq!(&pcm[i * 6..][..6], &[0, 0, i as u8, 128, 0, i as u8]);
+    }
+    assert_eq!(&pcm[89 * 6..], &[0; 7 * 6]);
+
+    // Replay the same span with a real 32-frame UDP subscriber alongside
+    // the 48-frame application output. Both must read identical samples.
+    let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+    rx.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.connect(rx.local_addr().unwrap()).unwrap();
+    socket.set_nonblocking(true).unwrap();
+    tx.stereo.as_mut().unwrap().bootstrap_next_ts(47999);
+    tx.flows.insert(0, Some(Flow {
+      output: Output::Dante(socket),
+      channel_indices: vec![Some(0), Some(1)],
+      next_ts: 48000,
+      fpp: 32,
+      bytes_per_sample: 3,
+      expires: Some(49000),
+      expired: Arc::new(AtomicBool::new(false)),
+    }));
+    tx.transmit(&mut rng, 48064, true);
+    assert_eq!(snapshot.try_read().unwrap().0, 48048);
+    for i in 0..3 {
+      let mut packet = [0; 256];
+      assert_eq!(rx.recv(&mut packet).unwrap(), 9 + 32 * 6);
+      assert_eq!(packet[0], 2);
+      let seconds = u32::from_be_bytes(packet[1..5].try_into().unwrap());
+      let ticks = u32::from_be_bytes(packet[5..9].try_into().unwrap());
+      assert_eq!(seconds * 48000 + ticks, 47976 + i as u32 * 32);
+      assert_eq!(&packet[9..201], &pcm[i * 192..(i + 1) * 192]);
+    }
+    assert_eq!(recv.try_recv().unwrap(), (ts0, pcm[..288].to_vec()));
+    assert_eq!(recv.try_recv().unwrap(), (ts1, pcm[288..].to_vec()));
+    // After a large forward step, skip stale data and realign at 1 ms.
+    tx.transmit(&mut rng, 49000, false);
+    assert!(recv.try_recv().is_err());
+    tx.transmit(&mut rng, 49008, false);
+    assert_eq!(recv.try_recv().unwrap(), (48984, vec![0; 288]));
+    tx.stereo = None;
+    tx.transmit(&mut rng, 49024, true);
+    assert_eq!(snapshot.try_read().unwrap().0, 49024);
+    assert_eq!(rx.recv(&mut [0; 256]).unwrap(), 201);
   }
 }

@@ -47,6 +47,10 @@ pub use crate::ring_buffer::new_owned as new_owned_ring_buffer;
 pub use settings::Settings;
 pub type AtomicSample = atomic::Atomic<Sample>;
 
+/// First sample's wire timestamp in sample ticks, then interleaved big-endian
+/// L24 (left, right). Called on the realtime TX thread. Never block here.
+pub type StereoL24Output = Box<dyn FnMut(u64, &[u8]) + Send + 'static>;
+
 /// Consistent (read_position, monotonic_time) snapshot written by the TX thread
 /// at the exact point it updates `read_position`. Readers use a seqlock protocol:
 /// odd seq = writer active, even seq = stable. Retry if seq changes between reads.
@@ -134,6 +138,7 @@ pub struct DeviceServer {
   mcast_tx: mpsc::Sender<crate::protocol::mcast::MulticastMessage>,
   tx_latency_ns: u32,
   tx_source_bit_depth: u8,
+  stereo_output: Option<StereoL24Output>,
   channels_sub_tx: watch::Sender<Option<Arc<ChannelsSubscriber>>>,
   flows_tx: Arc<Mutex<Option<FlowsTransmitter>>>,
   tx_multicasts: Arc<Mutex<Option<TransmitMulticasts>>>,
@@ -229,6 +234,7 @@ impl DeviceServer {
       mcast_tx,
       tx_latency_ns: settings.tx_latency_ns,
       tx_source_bit_depth: settings.tx_source_bit_depth,
+      stereo_output: None,
       channels_sub_tx,
       flows_tx,
       tx_multicasts,
@@ -340,6 +346,21 @@ impl DeviceServer {
     self.rx_shutdown_todo.take().unwrap().await;
   }
 
+  /// Schedule one additional fixed 48-frame output on channels 0 and 1.
+  /// Configure before starting TX. Like a persistent multicast flow it
+  /// drives the read head even with no Dante subscribers. It is private
+  /// to the application and cannot be edited through Dante flow control.
+  pub fn set_stereo_l24_output(&mut self, output: StereoL24Output) -> std::io::Result<()> {
+    if self.tx_shutdown_todo.is_some() || self.stereo_output.is_some() {
+      return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    if self.self_info.tx_channels.len() < 2 {
+      return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    self.stereo_output = Some(output);
+    Ok(())
+  }
+
   pub async fn transmit_from_external_buffer(
     &mut self,
     tx_channels_buffers: Vec<ExternalBufferParameters<Sample>>,
@@ -403,6 +424,9 @@ impl DeviceServer {
   ) {
     let clock_rx = self.clock_receiver.subscribe();
 
+    if self.stereo_output.is_some() {
+      assert!(rb_outputs.len() >= 2, "stereo output needs two TX buffers");
+    }
     let (flows_tx_handle, flows_tx_thread) = flows_tx::FlowsTransmitter::start(
       self.self_info.clone(),
       self.tx_latency_ns.try_into().unwrap(),
@@ -414,6 +438,7 @@ impl DeviceServer {
       read_position.unwrap_or_else(|| Arc::new(AtomicUsize::new(usize::MAX))),
       read_position_snapshot,
       on_transfer,
+      self.stereo_output.take(),
     );
     *self.flows_tx.lock().await = Some(flows_tx_handle);
     let txm = TransmitMulticasts::new(
