@@ -44,8 +44,6 @@ pub const MIN_SLEEP: Duration = Duration::from_millis(0); // to save CPU cycles,
 // it's better to have the clock in the past than in the future - otherwise Dante devices receiving from us go mad and fart
 const CLOCK_OFFSET_NS: ClockDiff = -500_000;
 
-pub type SamplesRequestCallback = Box<dyn FnMut(Clock, usize, &mut [Sample]) + Send + 'static>;
-
 enum Output {
   Dante(UdpSocket),
   StereoL24(super::StereoL24Output),
@@ -129,7 +127,7 @@ struct FlowsTransmitterInternal<P: ProxyToSamplesBuffer> {
   /// Reference instant for monotonic_nanos in the snapshot.
   snapshot_ref_instant: std::time::Instant,
   on_transfer: Option<TransferNotifier>,
-  //callback: SamplesRequestCallback,
+  processor: Option<super::TxSampleProcessor>,
 }
 
 impl<P: ProxyToSamplesBuffer> FlowsTransmitterInternal<P> {
@@ -189,7 +187,6 @@ impl<P: ProxyToSamplesBuffer> FlowsTransmitterInternal<P> {
         }
         for (index_in_flow, &ch_opt) in flow.channel_indices.iter().enumerate() {
           if let Some(ch_index) = ch_opt {
-            //(self.callback)(flow.next_ts, ch_index, &mut tmp_samples[0..flow.fpp]);
             // TODO remove not really necessary copy to tmp_samples, write_*_samples could read directly from ring buffer
             let r =
               self.channels_sources[ch_index].read_at(start_ts as usize, &mut tmp_samples[0..flow.fpp]);
@@ -207,7 +204,10 @@ impl<P: ProxyToSamplesBuffer> FlowsTransmitterInternal<P> {
               max_missing_samples = max_missing_samples.max(missing_samples);
             }
             let start = 9 + index_in_flow * flow.bytes_per_sample;
-            let samples = &tmp_samples[0..flow.fpp];
+            if let Some(process) = &mut self.processor {
+              process(start_ts, ch_index, &mut tmp_samples[..flow.fpp]);
+            }
+            let samples = &tmp_samples[..flow.fpp];
             match flow.bytes_per_sample {
               2 => write_s16_samples::<_, SmallRng>(
                 samples,
@@ -524,7 +524,7 @@ impl FlowsTransmitter {
     read_position: Arc<AtomicUsize>,
     read_position_snapshot: Option<Arc<super::ReadPositionSnapshot>>,
     on_transfer: Option<TransferNotifier>,
-    stereo_output: Option<super::StereoL24Output>,
+    hooks: super::TxHooks,
   ) {
     let latency: u32 = (latency_ns as u64 * sample_rate as u64 / 1_000_000_000u64).try_into().unwrap();
     let mut internal = FlowsTransmitterInternal {
@@ -532,7 +532,8 @@ impl FlowsTransmitter {
       clock_recv,
       sample_rate,
       flows: (0..MAX_FLOWS).map(|_| None).collect_vec(),
-      stereo: stereo_output.map(Flow::stereo_l24),
+      stereo: hooks.stereo_output.map(Flow::stereo_l24),
+      processor: hooks.processor,
       clock: MediaClock::new(false /* TODO */),
       channels_sources: channels_outputs,
       send_latency_samples: latency.try_into().unwrap(), // TODO in ALSA plugin should be 0, the more the worse because aplay wants to fill the whole buffer
@@ -556,7 +557,7 @@ impl FlowsTransmitter {
     };
     internal.run(start_time_rx).await;
   }
-  pub fn start<P: ProxyToSamplesBuffer + Send + Sync + 'static>(
+  pub(super) fn start<P: ProxyToSamplesBuffer + Send + Sync + 'static>(
     self_info: Arc<DeviceInfo>,
     tx_latency_ns: usize,
     tx_source_bit_depth: u8,
@@ -567,7 +568,7 @@ impl FlowsTransmitter {
     read_position: Arc<AtomicUsize>,
     read_position_snapshot: Option<Arc<super::ReadPositionSnapshot>>,
     on_transfer: Option<TransferNotifier>,
-    stereo_output: Option<super::StereoL24Output>,
+    hooks: super::TxHooks,
   ) -> (Self, JoinHandle<()>) {
     let (tx, rx) = mpsc::channel(100);
     let tx1 = tx.clone();
@@ -588,7 +589,7 @@ impl FlowsTransmitter {
         read_position,
         read_position_snapshot,
         on_transfer,
-        stereo_output,
+        hooks,
       )
       .boxed_local()
     });
@@ -823,6 +824,7 @@ mod tests {
       sample_rate: 48000,
       flows: vec![],
       stereo: Some(stereo),
+      processor: None,
       clock: MediaClock::new(false),
       channels_sources: vec![l, r],
       send_latency_samples: 0,
@@ -883,6 +885,34 @@ mod tests {
     }
     assert_eq!(recv.try_recv().unwrap(), (ts0, pcm[..288].to_vec()));
     assert_eq!(recv.try_recv().unwrap(), (ts1, pcm[288..].to_vec()));
+    // Process the already buffered samples in scratch space. The callback
+    // sees ring positions (not wire timestamps) and both source channels.
+    tx.processor = Some(Box::new(|pos, ch, samples| {
+      for (i, sample) in samples.iter_mut().enumerate() {
+        if *sample != 0 {
+          *sample = ((pos + i - 48000 + 100 * ch) as Sample) << 8;
+        }
+      }
+    }));
+    tx.stereo.as_mut().unwrap().bootstrap_next_ts(47999);
+    tx.flows[0].as_mut().unwrap().bootstrap_next_ts(47999);
+    tx.transmit(&mut rng, 48064, true);
+    let mut processed = recv.try_recv().unwrap().1;
+    processed.extend(recv.try_recv().unwrap().1);
+    for i in 0..89 {
+      assert_eq!(&processed[i * 6..][..6], &[0, 0, i as u8, 0, 0, 100 + i as u8]);
+    }
+    assert_eq!(&processed[89 * 6..], &[0; 7 * 6]);
+    for frame in processed.chunks_exact(32 * 6) {
+      let mut packet = [0; 201];
+      assert_eq!(rx.recv(&mut packet).unwrap(), packet.len());
+      assert_eq!(&packet[9..], frame);
+    }
+    tx.processor = None;
+    let mut original = [0; 2];
+    tx.channels_sources[1].read_at(48000, &mut original);
+    assert_eq!(original, [i32::MIN + 1, i32::MIN + 257]);
+
     // After a large forward step, skip stale data and realign at 1 ms.
     tx.transmit(&mut rng, 49000, false);
     assert!(recv.try_recv().is_err());

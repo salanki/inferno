@@ -51,6 +51,19 @@ pub type AtomicSample = atomic::Atomic<Sample>;
 /// L24 (left, right). Called on the realtime TX thread. Never block here.
 pub type StereoL24Output = Box<dyn FnMut(u64, &[u8]) + Send + 'static>;
 
+/// Process a channel of outgoing PCM in place before packing and dithering.
+/// Arguments are the first ring sample's clock, source channel index and
+/// scratch samples (including silence padding). Flows can overlap and use
+/// different packet sizes. Key time-dependent processing by sample clock,
+/// never by call count. Runs on the realtime TX thread, so do not allocate or block.
+pub type TxSampleProcessor = Box<dyn FnMut(Clock, usize, &mut [Sample]) + Send + 'static>;
+
+#[derive(Default)]
+struct TxHooks {
+  stereo_output: Option<StereoL24Output>,
+  processor: Option<TxSampleProcessor>,
+}
+
 /// Consistent (read_position, monotonic_time) snapshot written by the TX thread
 /// at the exact point it updates `read_position`. Readers use a seqlock protocol:
 /// odd seq = writer active, even seq = stable. Retry if seq changes between reads.
@@ -138,7 +151,7 @@ pub struct DeviceServer {
   mcast_tx: mpsc::Sender<crate::protocol::mcast::MulticastMessage>,
   tx_latency_ns: u32,
   tx_source_bit_depth: u8,
-  stereo_output: Option<StereoL24Output>,
+  tx_hooks: TxHooks,
   channels_sub_tx: watch::Sender<Option<Arc<ChannelsSubscriber>>>,
   flows_tx: Arc<Mutex<Option<FlowsTransmitter>>>,
   tx_multicasts: Arc<Mutex<Option<TransmitMulticasts>>>,
@@ -234,7 +247,7 @@ impl DeviceServer {
       mcast_tx,
       tx_latency_ns: settings.tx_latency_ns,
       tx_source_bit_depth: settings.tx_source_bit_depth,
-      stereo_output: None,
+      tx_hooks: TxHooks::default(),
       channels_sub_tx,
       flows_tx,
       tx_multicasts,
@@ -346,18 +359,28 @@ impl DeviceServer {
     self.rx_shutdown_todo.take().unwrap().await;
   }
 
+  /// Install one processor for the next transmission, shared by Dante and
+  /// stereo L24. The source ring and its peak meter stay unmodified.
+  pub fn set_tx_sample_processor(&mut self, processor: TxSampleProcessor) -> std::io::Result<()> {
+    if self.tx_shutdown_todo.is_some() || self.tx_hooks.processor.is_some() {
+      return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    self.tx_hooks.processor = Some(processor);
+    Ok(())
+  }
+
   /// Schedule one additional fixed 48-frame output on channels 0 and 1.
   /// Configure before starting TX. Like a persistent multicast flow it
   /// drives the read head even with no Dante subscribers. It is private
   /// to the application and cannot be edited through Dante flow control.
   pub fn set_stereo_l24_output(&mut self, output: StereoL24Output) -> std::io::Result<()> {
-    if self.tx_shutdown_todo.is_some() || self.stereo_output.is_some() {
+    if self.tx_shutdown_todo.is_some() || self.tx_hooks.stereo_output.is_some() {
       return Err(std::io::ErrorKind::AlreadyExists.into());
     }
     if self.self_info.tx_channels.len() < 2 {
       return Err(std::io::ErrorKind::InvalidInput.into());
     }
-    self.stereo_output = Some(output);
+    self.tx_hooks.stereo_output = Some(output);
     Ok(())
   }
 
@@ -424,7 +447,7 @@ impl DeviceServer {
   ) {
     let clock_rx = self.clock_receiver.subscribe();
 
-    if self.stereo_output.is_some() {
+    if self.tx_hooks.stereo_output.is_some() {
       assert!(rb_outputs.len() >= 2, "stereo output needs two TX buffers");
     }
     let (flows_tx_handle, flows_tx_thread) = flows_tx::FlowsTransmitter::start(
@@ -438,7 +461,7 @@ impl DeviceServer {
       read_position.unwrap_or_else(|| Arc::new(AtomicUsize::new(usize::MAX))),
       read_position_snapshot,
       on_transfer,
-      self.stereo_output.take(),
+      std::mem::take(&mut self.tx_hooks),
     );
     *self.flows_tx.lock().await = Some(flows_tx_handle);
     let txm = TransmitMulticasts::new(
